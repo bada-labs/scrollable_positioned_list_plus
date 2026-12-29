@@ -1,3 +1,11 @@
+# 0.4.1
+* An empty list can be created with an `initialScrollIndex` and shows that item once items arrive. It failed an assertion before.
+* `jumpTo` and `scrollTo` on an empty list no longer make the item builder run with index -1 once items arrive.
+* `ScrollOffsetListener` keeps reporting changes after `scrollTo` moved to an item far away.
+* A `ScrollOffsetController` given to an existing list is attached.
+* The future of `scrollTo` completes when the list is removed, or another scroll replaces it, before the animation starts.
+* Dispose the scroll controllers of the list.
+
 # 0.4.0
 First release of `scrollable_positioned_list_plus`, a maintained successor of `scrollable_positioned_list` 0.3.8.
 * Replace the `cacheExtent` and `cacheExtentStyle` APIs deprecated in Flutter 3.44 with `ScrollCacheExtent`. Cache sizes are unchanged.
