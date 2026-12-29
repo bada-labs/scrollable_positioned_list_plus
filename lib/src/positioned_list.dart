@@ -150,6 +150,9 @@ class _PositionedListState extends State<PositionedList> {
   @override
   void dispose() {
     scrollController.removeListener(_schedulePositionNotificationUpdate);
+    if (widget.controller == null) {
+      scrollController.dispose();
+    }
     super.dispose();
   }
 

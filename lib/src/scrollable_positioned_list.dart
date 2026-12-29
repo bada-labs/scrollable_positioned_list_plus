@@ -316,7 +316,8 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
 
   AnimationController? _animationController;
 
-  double previousOffset = 0;
+  /// Completes the future of a [_startScroll] whose animation has not started.
+  void Function()? _abandonPendingStart;
 
   @override
   void initState() {
@@ -332,15 +333,24 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
     widget.scrollOffsetController?._attach(this);
     primary.itemPositionsNotifier.itemPositions.addListener(_updatePositions);
     secondary.itemPositionsNotifier.itemPositions.addListener(_updatePositions);
-    primary.scrollController.addListener(() {
-      final currentOffset = primary.scrollController.offset;
-      final offsetChange = currentOffset - previousOffset;
-      previousOffset = currentOffset;
-      if (!_isTransitioning |
-          (widget.scrollOffsetNotifier?.recordProgrammaticScrolls ?? false)) {
-        widget.scrollOffsetNotifier?.changeController.add(offsetChange);
-      }
-    });
+    // The two lists trade places after a long scroll, so listen to both and
+    // report the one that is primary at the time.
+    for (final details in [primary, secondary]) {
+      details.scrollController.addListener(() => _reportOffsetChange(details));
+    }
+  }
+
+  void _reportOffsetChange(_ListDisplayDetails details) {
+    final currentOffset = details.scrollController.offset;
+    final offsetChange = currentOffset - details.previousOffset;
+    details.previousOffset = currentOffset;
+    if (details != primary) {
+      return;
+    }
+    if (!_isTransitioning ||
+        (widget.scrollOffsetNotifier?.recordProgrammaticScrolls ?? false)) {
+      widget.scrollOffsetNotifier?.changeController.add(offsetChange);
+    }
   }
 
   @override
@@ -365,7 +375,10 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
     secondary.itemPositionsNotifier.itemPositions.removeListener(
       _updatePositions,
     );
+    _abandonPendingStart?.call();
     _animationController?.dispose();
+    primary.scrollController.dispose();
+    secondary.scrollController.dispose();
     super.dispose();
   }
 
@@ -379,12 +392,22 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
       widget.itemScrollController?._detach();
       widget.itemScrollController?._attach(this);
     }
+    if (oldWidget.scrollOffsetController?._scrollableListState == this) {
+      oldWidget.scrollOffsetController?._detach();
+    }
+    if (widget.scrollOffsetController?._scrollableListState != this) {
+      widget.scrollOffsetController?._detach();
+      widget.scrollOffsetController?._attach(this);
+    }
 
     if (widget.itemCount == 0) {
-      setState(() {
-        primary.target = 0;
-        secondary.target = 0;
-      });
+      // A list that has not had items yet keeps its initial scroll index.
+      if (oldWidget.itemCount > 0) {
+        setState(() {
+          primary.target = 0;
+          secondary.target = 0;
+        });
+      }
     } else {
       if (primary.target > widget.itemCount - 1) {
         setState(() {
@@ -419,7 +442,8 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
                       itemBuilder: widget.itemBuilder,
                       separatorBuilder: widget.separatorBuilder,
                       itemCount: widget.itemCount,
-                      positionedIndex: primary.target,
+                      positionedIndex:
+                          widget.itemCount == 0 ? 0 : primary.target,
                       controller: primary.scrollController,
                       itemPositionsNotifier: primary.itemPositionsNotifier,
                       scrollDirection: widget.scrollDirection,
@@ -450,7 +474,8 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
                         separatorBuilder: widget.separatorBuilder,
                         itemCount: widget.itemCount,
                         itemPositionsNotifier: secondary.itemPositionsNotifier,
-                        positionedIndex: secondary.target,
+                        positionedIndex:
+                            widget.itemCount == 0 ? 0 : secondary.target,
                         controller: secondary.scrollController,
                         scrollDirection: widget.scrollDirection,
                         reverse: widget.reverse,
@@ -485,7 +510,7 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
   void _jumpTo({required int index, required double alignment}) {
     _stopScroll(canceled: true);
     if (index > widget.itemCount - 1) {
-      index = widget.itemCount - 1;
+      index = max(0, widget.itemCount - 1);
     }
     setState(() {
       primary.scrollController.jumpTo(0);
@@ -502,19 +527,21 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
     required List<double> opacityAnimationWeights,
   }) async {
     if (index > widget.itemCount - 1) {
-      index = widget.itemCount - 1;
+      index = max(0, widget.itemCount - 1);
     }
     if (_isTransitioning) {
       final scrollCompleter = Completer<void>();
       _stopScroll(canceled: true);
       SchedulerBinding.instance.addPostFrameCallback((_) async {
-        await _startScroll(
-          index: index,
-          alignment: alignment,
-          duration: duration,
-          curve: curve,
-          opacityAnimationWeights: opacityAnimationWeights,
-        );
+        if (mounted) {
+          await _startScroll(
+            index: index,
+            alignment: alignment,
+            duration: duration,
+            curve: curve,
+            opacityAnimationWeights: opacityAnimationWeights,
+          );
+        }
         scrollCompleter.complete();
       });
       await scrollCompleter.future;
@@ -559,9 +586,19 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
           primary.scrollController.position.viewportDimension;
       final startCompleter = Completer<void>();
       final endCompleter = Completer<void>();
+      _abandonPendingStart = () {
+        startAnimationCallback = () {};
+        _abandonPendingStart = null;
+        startCompleter.complete();
+        endCompleter.complete();
+      };
       startAnimationCallback = () {
         SchedulerBinding.instance.addPostFrameCallback((_) {
+          if (startCompleter.isCompleted) {
+            return;
+          }
           startAnimationCallback = () {};
+          _abandonPendingStart = null;
           _animationController?.dispose();
           final animationController = AnimationController(
             vsync: this,
@@ -613,6 +650,7 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
     }
 
     if (canceled) {
+      _abandonPendingStart?.call();
       if (primary.scrollController.hasClients) {
         primary.scrollController.jumpTo(primary.scrollController.offset);
       }
@@ -679,6 +717,9 @@ class _ListDisplayDetails {
 
   final itemPositionsNotifier = ItemPositionsNotifier();
   final scrollController = ScrollController(keepScrollOffset: false);
+
+  /// The scroll offset when it was last reported.
+  double previousOffset = 0;
 
   /// The index of the item to scroll to.
   int target = 0;
